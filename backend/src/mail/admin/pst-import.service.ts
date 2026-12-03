@@ -15,6 +15,7 @@ import { normalizeMailText } from '../mail-text.util';
 import { isOutlookDrawing } from '../outlook-drawing.util';
 import { archiveHasEncrypted } from '../archive-names.util';
 import { checkPstFile, explainPstError } from './pst-file-check.util';
+import { resolveMessageId } from '../message-identity.util';
 
 /** Data shape sent from the worker thread for each PST message */
 interface WorkerMessageData {
@@ -361,14 +362,22 @@ export class PstImportService implements OnModuleInit {
       bodyHtml: normalizeMailText(raw.bodyHtml),
     };
 
-    const internetMessageId =
+    let internetMessageId =
       data.internetMessageId || `pst-${data.descriptorNodeId}-${Date.now()}`;
 
-    // Idempotency
-    const exists = await this.emailRepo.findOne({ where: { internetMessageId } });
-    if (exists) {
+    // ¿Ya está? El Message-ID solo no alcanza: Outlook lo repite entre MTO
+    // distintos (ver message-identity.util.ts).
+    const decision = await resolveMessageId(this.emailRepo, internetMessageId, data);
+    if (decision.action === 'skip') {
       stats.skippedDuplicates++;
       return;
+    }
+    if (decision.collidedWith) {
+      this.logger.warn(
+        `PST: "${data.subject}" (${data.fromAddress}) trae el mismo Message-ID que "${decision.collidedWith.subject}": ` +
+        `se guarda como ${decision.messageId}`,
+      );
+      internetMessageId = decision.messageId;
     }
 
     const { mailCode, folder: detectedFolder, references } = this.mailParserService.parse(

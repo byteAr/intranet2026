@@ -15,6 +15,7 @@ import { expandTnef } from './tnef.util';
 import { isOutlookDrawing } from './outlook-drawing.util';
 import { archiveHasEncrypted } from './archive-names.util';
 import { MailAlertsService } from './mail-alerts.service';
+import { resolveMessageId } from './message-identity.util';
 
 export interface IngestData {
   internetMessageId: string;
@@ -33,6 +34,14 @@ export interface IngestData {
    * del MTO como fecha de ingreso, así lo viejo no aparece como "no leído".
    */
   restore?: boolean;
+}
+
+export interface MissingCheckItem {
+  messageId?: string | null;
+  subject?: string | null;
+  fromAddress?: string | null;
+  date?: string | null;
+  isSentFolder?: boolean;
 }
 
 export interface IngestResult {
@@ -73,11 +82,21 @@ export class MailIngestService {
       bodyHtml: normalizeMailText(raw.bodyHtml),
     };
 
-    // Idempotency check by internetMessageId
-    const existing = await this.emailRepo.findOne({
-      where: { internetMessageId: data.internetMessageId },
-    });
-    if (existing) return { saved: null, skipped: true };
+    // ¿Ya está? No alcanza con el Message-ID: Outlook lo repite entre MTO
+    // distintos (UOM 1443/26 se perdió así el 01/12/2026). Ver message-identity.util.ts.
+    const decision = await resolveMessageId(this.emailRepo, data.internetMessageId, data);
+    if (decision.action === 'skip') {
+      this.logger.debug(`Ya estaba: "${data.subject}" <${data.internetMessageId}>`);
+      return { saved: null, skipped: true };
+    }
+    if (decision.collidedWith) {
+      this.logger.warn(
+        `Message-ID repetido con otro MTO: "${data.subject}" (${data.fromAddress}) trae el mismo ID que ` +
+        `"${decision.collidedWith.subject}" del ${new Date(decision.collidedWith.date).toISOString().slice(0, 10)}: ` +
+        `se guarda como ${decision.messageId}`,
+      );
+      data.internetMessageId = decision.messageId;
+    }
 
     // Deduplication for sent emails: Outlook and the SMTP relay both store a copy
     // in the Sent folder with slightly different Message-IDs. Skip if an email with
@@ -159,6 +178,38 @@ export class MailIngestService {
     this.mailGateway?.notifyNewEmail(saved);
 
     return { saved, skipped: false };
+  }
+
+  /**
+   * Revisión del buzón (mail-bridge, "revisar"): de una lista de mensajes
+   * (Message-ID, asunto, remitente, fecha) dice cuáles NO están en la intranet,
+   * con el mismo criterio que ingest(). El puente baja completos solo esos.
+   */
+  async findMissing(items: MissingCheckItem[]): Promise<number[]> {
+    const missing: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const msg = {
+        subject: normalizeMailText(it.subject ?? ''),
+        fromAddress: it.fromAddress ?? '',
+        date: it.date ? new Date(it.date) : null,
+      };
+      if (it.messageId) {
+        const decision = await resolveMessageId(this.emailRepo, it.messageId, msg);
+        if (decision.action === 'skip') continue;
+      }
+      // Sin Message-ID, o enviados (Outlook y el relay guardan copias con IDs
+      // distintos): se busca por remitente + asunto + fecha exacta.
+      if ((!it.messageId || it.isSentFolder) && msg.date && !Number.isNaN(msg.date.getTime())) {
+        const same = await this.emailRepo.findOne({
+          where: { subject: msg.subject, fromAddress: msg.fromAddress, date: msg.date },
+          select: ['id'],
+        });
+        if (same) continue;
+      }
+      missing.push(i);
+    }
+    return missing;
   }
 
   private async saveAttachments(

@@ -24,7 +24,7 @@ import { randomUUID } from 'crypto';
 import { join } from 'path';
 import { MailService } from './mail.service';
 import { SmtpSenderService } from './smtp-sender.service';
-import { MailIngestService } from './mail-ingest.service';
+import { MailIngestService, MissingCheckItem } from './mail-ingest.service';
 import { LdapRecipientsService } from './ldap-recipients.service';
 import { DecryptedAttachmentService } from './decrypted-attachment.service';
 import { SienaFileService } from './siena-file.service';
@@ -364,6 +364,15 @@ export class MailController {
     });
     if (result.skipped) return { ok: true, skipped: true };
     return { ok: true, id: result.saved!.id };
+  }
+
+  /** Revisión del buzón: de los mensajes que manda el puente, cuáles faltan (índices). */
+  @Post('bridge/missing')
+  @Public()
+  @UseGuards(BridgeSecretGuard)
+  async bridgeMissing(@Body() body: { items?: MissingCheckItem[] }) {
+    const items = Array.isArray(body?.items) ? body.items.slice(0, 500) : [];
+    return { missing: await this.mailIngestService.findMissing(items) };
   }
 
   @Get('bridge/recipients')

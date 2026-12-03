@@ -33,6 +33,22 @@ const MAX_MESSAGES_PER_CYCLE = 50;
 // cola entera. Al saltearlo queda constancia en el log con ATENCIÓN.
 const MAX_UID_RETRIES = 5;
 
+// Revisión del buzón (ver _auditMailbox): tiempo máximo por ciclo, así el
+// correo nuevo no espera mientras se revisa un rango largo (sigue en el
+// ciclo siguiente desde donde quedó).
+const AUDIT_BUDGET_MS = 4 * 60 * 1000;
+// Revisión nocturna automática: desde las 3 (hora de Argentina), los últimos días.
+const NIGHTLY_AUDIT_HOUR = 3;
+const NIGHTLY_AUDIT_DAYS = 7;
+// Carpetas que no se revisan: borradores, bandeja de salida, correo no deseado.
+const AUDIT_SKIP_NAMES = ['borrador', 'draft', 'outbox', 'bandeja de salida', 'junk', 'no deseado', 'spam'];
+
+/** Fecha (AAAA-MM-DD) y hora en Argentina (UTC-3, sin horario de verano). */
+function argentinaNow(offsetDays = 0) {
+  const d = new Date(Date.now() - 3 * 3600 * 1000 + offsetDays * 86400 * 1000);
+  return { date: d.toISOString().slice(0, 10), hour: d.getUTCHours() };
+}
+
 function loadState() {
   try {
     return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
@@ -201,9 +217,10 @@ class ImapPoller {
 
     try {
       await client.connect();
-      await this._reingestRequested(client);
       await this._fetchFromMailbox(client, 'INBOX', false);
       await this._fetchFromSent(client);
+      await this._reingestRequested(client);
+      await this._nightlyAudit(client);
       await client.logout();
     } catch (err) {
       // imapflow informa cualquier NO/BAD del servidor como "Command failed":
@@ -318,8 +335,14 @@ class ImapPoller {
     if (Array.isArray(pedido?.sinTexto) && pedido.sinTexto.length) {
       await this._reingestWithoutText(client, pedido.sinTexto);
     }
+    // { "revisar": { "desde": "2026-04-28", "hasta": "2026-12-03" } }
+    if (pedido?.revisar && typeof pedido.revisar === 'object') {
+      const r = pedido.revisar;
+      const res = await this._auditMailbox(client, r.desde, r.hasta || argentinaNow().date, r.avance, 'Revisar');
+      if (!res.done) quedan.revisar = { desde: r.desde, hasta: r.hasta, avance: res.avance };
+    }
     for (const [mailbox, uids] of Object.entries(pedido || {})) {
-      if (mailbox === 'sinTexto' || !Array.isArray(uids) || !uids.length) continue;
+      if (mailbox === 'sinTexto' || mailbox === 'revisar' || !Array.isArray(uids) || !uids.length) continue;
       let lock;
       try {
         lock = await client.getMailboxLock(mailbox);
@@ -344,7 +367,7 @@ class ImapPoller {
             this.log(`Releer uid=${uid} de ${mailbox}: falla de infraestructura, se reintenta en el próximo ciclo`);
             continue;
           }
-          this.log(`Releer uid=${uid} de ${mailbox}: ${resultado === 'ok' ? 'listo' : 'el backend lo rechazó de nuevo (ver el error de arriba)'}`);
+          this.log(`Releer uid=${uid} de ${mailbox}: ${resultado === 'ok' ? 'listo' : resultado === 'dup' ? 'ya estaba en la intranet' : 'el backend lo rechazó de nuevo (ver el error de arriba)'}`);
           if (this.state.__retries) delete this.state.__retries[`${mailbox}:${uid}`];
         }
       } finally {
@@ -431,6 +454,160 @@ class ImapPoller {
 
       this.log(`Buscar sin texto ${fecha}: ${revisados} mensaje(s) de ese día revisados en ${carpetas.length} carpeta(s), ${encontrados} sin texto${falla ? ' — hubo fallas (ver arriba): volver a pedirlo' : ''}`);
     }
+  }
+
+  /**
+   * Revisión del buzón: recorre TODAS las carpetas (salvo borradores, bandeja
+   * de salida y no deseado), toma los mensajes que llegaron entre esas fechas
+   * (hora de Argentina) y le pregunta a la intranet cuáles no tiene
+   * (POST /api/mail/bridge/missing, con Message-ID, asunto, remitente y fecha).
+   * Solo esos se bajan completos y se ingresan.
+   *
+   * Por qué (03/12/2026): el puente solo mira el INBOX y Enviados por UID. Un
+   * MTO que se archiva antes de que el puente lo lea, o que la intranet
+   * descartó (Message-ID repetido: UOM 1443/26), se perdía sin que nadie lo
+   * notara. Esto los encuentra estén donde estén.
+   *
+   * Trabaja como mucho AUDIT_BUDGET_MS por ciclo; `avance` dice dónde sigue:
+   * { hechas: [carpetas terminadas], carpeta, uid: último revisado }.
+   * Devuelve { done, avance }.
+   */
+  async _auditMailbox(client, desdeStr, hastaStr, avance, etiqueta) {
+    const valida = (f) => typeof f === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(f);
+    if (!valida(desdeStr) || !valida(hastaStr)) {
+      this.log(`${etiqueta}: fechas inválidas (usar AAAA-MM-DD en "desde" y "hasta") — se descarta el pedido`);
+      return { done: true };
+    }
+    const desde = new Date(`${desdeStr}T00:00:00-03:00`);
+    const hasta = new Date(new Date(`${hastaStr}T00:00:00-03:00`).getTime() + 86400 * 1000);
+    const limite = Date.now() + AUDIT_BUDGET_MS;
+    const prog = {
+      hechas: Array.isArray(avance?.hechas) ? [...avance.hechas] : [],
+      carpeta: avance?.carpeta || null,
+      uid: Number(avance?.uid) || 0,
+      revisados: Number(avance?.revisados) || 0,
+      faltaban: Number(avance?.faltaban) || 0,
+      ingresados: Number(avance?.ingresados) || 0,
+    };
+    if (!prog.hechas.length && !prog.carpeta) {
+      this.log(`${etiqueta}: empieza la revisión del buzón del ${desdeStr} al ${hastaStr}`);
+    }
+
+    let carpetas;
+    try {
+      carpetas = (await client.list()).filter((m) => {
+        if (m.flags && m.flags.has && m.flags.has('\\Noselect')) return false;
+        if (['\\Drafts', '\\Junk'].includes(m.specialUse)) return false;
+        const nombre = (m.path || '').toLowerCase();
+        return !AUDIT_SKIP_NAMES.some((s) => nombre.includes(s));
+      });
+    } catch (err) {
+      this.log(`${etiqueta}: no se pudieron listar las carpetas (${err.message}) — sigue en el próximo ciclo`);
+      return { done: false, avance: prog };
+    }
+
+    const direccion = (lista) => {
+      const a = Array.isArray(lista) ? lista[0] : null;
+      return (a && (a.address || a.name)) || '';
+    };
+
+    for (const carpeta of carpetas) {
+      const nombre = carpeta.path;
+      if (prog.hechas.includes(nombre)) continue;
+      const esEnviados = SENT_FOLDER_NAMES.some((s) => nombre.toLowerCase().includes(s));
+      const desdeUid = prog.carpeta === nombre ? prog.uid : 0;
+      let lock;
+      try {
+        lock = await client.getMailboxLock(nombre);
+      } catch {
+        prog.hechas.push(nombre);
+        continue;
+      }
+      try {
+        // Este servidor no responde los SEARCH: se recorre la fecha de llegada.
+        const uids = [];
+        if (client.mailbox && client.mailbox.exists > 0) {
+          for await (const m of client.fetch('1:*', { uid: true, internalDate: true })) {
+            if (m.uid > desdeUid && m.internalDate >= desde && m.internalDate < hasta) uids.push(m.uid);
+          }
+        }
+        uids.sort((a, b) => a - b);
+
+        for (let i = 0; i < uids.length; i += 200) {
+          if (Date.now() > limite) {
+            this.log(`${etiqueta}: pausa (tiempo del ciclo) en ${nombre} — sigue en el próximo ciclo. Hasta acá: ${prog.revisados} revisados, ${prog.ingresados} ingresados`);
+            return { done: false, avance: prog };
+          }
+          const tanda = uids.slice(i, i + 200);
+          const sobres = [];
+          for await (const m of client.fetch(tanda.join(','), { uid: true, envelope: true }, { uid: true })) {
+            sobres.push(m);
+          }
+          sobres.sort((a, b) => a.uid - b.uid);
+          const items = sobres.map((m) => ({
+            messageId: m.envelope?.messageId || null,
+            subject: m.envelope?.subject || '(sin asunto)',
+            fromAddress: direccion(m.envelope?.from),
+            date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : null,
+            isSentFolder: esEnviados,
+          }));
+          const res = await requestBackend(this.config.backendUrl, this.config.secret, 'POST', '/api/mail/bridge/missing', { items });
+          if (res.status === 404) {
+            this.log(`${etiqueta}: la intranet todavía no tiene la revisión (falta actualizar el backend) — se reintenta más tarde`);
+            return { done: false, avance: prog, sinEndpoint: true };
+          }
+          if (res.status !== 200) throw new Error(`la intranet respondió ${res.status} a la revisión`);
+          const faltan = (JSON.parse(res.body).missing || []).map(Number);
+          prog.revisados += sobres.length;
+
+          for (const idx of faltan) {
+            const m = sobres[idx];
+            if (!m) continue;
+            prog.faltaban++;
+            this.log(`${etiqueta}: no está en la intranet → ${nombre} uid=${m.uid} "${items[idx].subject}" de ${items[idx].fromAddress} (${items[idx].date || 'sin fecha'}) ${items[idx].messageId || '(sin Message-ID)'}`);
+            const resultado = await this._processMessage(client, m.uid, esEnviados);
+            if (resultado === 'infra') throw new Error(`falla al ingresar uid=${m.uid}`);
+            if (resultado === 'ok') prog.ingresados++;
+          }
+          prog.carpeta = nombre;
+          prog.uid = tanda[tanda.length - 1];
+        }
+        prog.hechas.push(nombre);
+        prog.carpeta = null;
+        prog.uid = 0;
+      } catch (err) {
+        this.log(`${etiqueta}: error en ${nombre} (${err.message}) — sigue en el próximo ciclo desde ahí`);
+        return { done: false, avance: prog };
+      } finally {
+        lock.release();
+      }
+    }
+
+    this.log(`${etiqueta}: terminada la revisión del ${desdeStr} al ${hastaStr}: ${prog.revisados} mensaje(s) en ${carpetas.length} carpeta(s); faltaban ${prog.faltaban}, ingresados ${prog.ingresados}${prog.faltaban > prog.ingresados ? ' (los demás ya estaban o el backend los rechazó: ver arriba)' : ''}`);
+    return { done: true, avance: prog };
+  }
+
+  /**
+   * Revisión nocturna: una vez por día, desde las 3 (hora de Argentina),
+   * revisa los últimos NIGHTLY_AUDIT_DAYS días de todas las carpetas. Si un MTO
+   * se archivó antes de que el puente lo viera, entra a más tardar esa noche.
+   */
+  async _nightlyAudit(client) {
+    const ahora = argentinaNow();
+    if (ahora.hour < NIGHTLY_AUDIT_HOUR) return;
+    const estado = this.state.__revisionNocturna || {};
+    if (estado.fecha === ahora.date && estado.terminada) return;
+
+    const enCurso = estado.fecha === ahora.date ? estado.avance : null;
+    const desde = argentinaNow(-NIGHTLY_AUDIT_DAYS).date;
+    const res = await this._auditMailbox(client, desde, ahora.date, enCurso, 'Revisión nocturna');
+    // Sin la revisión en el backend (todavía no actualizado): no se insiste hasta mañana.
+    this.state.__revisionNocturna = {
+      fecha: ahora.date,
+      terminada: res.done || !!res.sinEndpoint,
+      avance: res.done ? undefined : res.avance,
+    };
+    saveState(this.state);
   }
 
   async _fetchFromMailbox(client, mailbox, isSentFolder) {
@@ -555,7 +732,13 @@ class ImapPoller {
         attachments,
       };
 
-      await postToBackend(this.config.backendUrl, this.config.secret, payload);
+      const respuesta = await postToBackend(this.config.backendUrl, this.config.secret, payload);
+      // La intranet lo da por repetido: decirlo así (hasta el 03/12/2026 se
+      // anotaba "Ingested" igual y un MTO descartado parecía ingresado).
+      if (respuesta && respuesta.skipped) {
+        this.log(`Ya estaba en la intranet uid=${uid} "${payload.subject}" <${internetMessageId}>`);
+        return 'dup';
+      }
       this.log(`Ingested uid=${uid} <${internetMessageId}>`);
       return 'ok';
     } catch (err) {

@@ -556,7 +556,7 @@ class ImapPoller {
             this.log(`${etiqueta}: la intranet todavía no tiene la revisión (falta actualizar el backend) — se reintenta más tarde`);
             return { done: false, avance: prog, sinEndpoint: true };
           }
-          if (res.status !== 200) throw new Error(`la intranet respondió ${res.status} a la revisión`);
+          if (res.status < 200 || res.status >= 300) throw new Error(`la intranet respondió ${res.status} a la revisión`);
           const faltan = (JSON.parse(res.body).missing || []).map(Number);
           prog.revisados += sobres.length;
 

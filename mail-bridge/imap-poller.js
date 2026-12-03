@@ -40,8 +40,11 @@ const AUDIT_BUDGET_MS = 4 * 60 * 1000;
 // Revisión nocturna automática: desde las 3 (hora de Argentina), los últimos días.
 const NIGHTLY_AUDIT_HOUR = 3;
 const NIGHTLY_AUDIT_DAYS = 7;
-// Carpetas que no se revisan: borradores, bandeja de salida, correo no deseado.
-const AUDIT_SKIP_NAMES = ['borrador', 'draft', 'outbox', 'bandeja de salida', 'junk', 'no deseado', 'spam'];
+// Carpetas que no se revisan: borradores, bandeja de salida, correo no deseado y
+// la papelera (03/12/2026: la primera revisión trajo de "Elementos eliminados"
+// pruebas de Outlook, avisos de "Sin entregar" y borradores descartados).
+const AUDIT_SKIP_NAMES = ['borrador', 'draft', 'outbox', 'bandeja de salida', 'junk', 'no deseado', 'spam',
+  'eliminad', 'deleted', 'papelera', 'trash'];
 
 /** Fecha (AAAA-MM-DD) y hora en Argentina (UTC-3, sin horario de verano). */
 function argentinaNow(offsetDays = 0) {
@@ -497,7 +500,7 @@ class ImapPoller {
     try {
       carpetas = (await client.list()).filter((m) => {
         if (m.flags && m.flags.has && m.flags.has('\\Noselect')) return false;
-        if (['\\Drafts', '\\Junk'].includes(m.specialUse)) return false;
+        if (['\\Drafts', '\\Junk', '\\Trash'].includes(m.specialUse)) return false;
         const nombre = (m.path || '').toLowerCase();
         return !AUDIT_SKIP_NAMES.some((s) => nombre.includes(s));
       });
